@@ -55,6 +55,8 @@ def main(argv: list[str] | None = None) -> None:
     # context
     p_ctx = sub.add_parser("context", help="Emit context for LLM consumption (stdout)")
     p_ctx.add_argument("path", nargs="?", default=".")
+    p_ctx.add_argument("--for", dest="task", metavar="TASK",
+                       help="Start with the files that match a task, e.g. \"rate limit the login\"")
     p_ctx.add_argument("--full", action="store_true", help="Include related L2 cards")
     p_ctx.add_argument("--tree-only", action="store_true", help="Only L1 tree")
     p_ctx.add_argument("--workset-only", action="store_true", help="Only L0 workset")
@@ -256,6 +258,7 @@ def cmd_context(args: argparse.Namespace) -> None:
         include_workset=not args.tree_only,
         include_tree=not args.workset_only,
         include_related=args.full,
+        task=args.task,
         meta=meta,
     )
     print(output)

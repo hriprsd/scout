@@ -17,6 +17,7 @@ from scout.config import RepoMeta, load_meta
 from scout.hash import read_source
 from scout.git import GitState, get_diff_stats, infer_intent
 from scout.store import CardStore
+from scout.match import find_files, task_terms, words
 from scout.sync import sync
 from scout.tree import generate_tree
 
@@ -32,6 +33,7 @@ def generate_context(
     include_related: bool = False,
     max_file_lines: int = 300,
     meta: RepoMeta | None = None,
+    task: str | None = None,
 ) -> str:
     sections: list[str] = []
 
@@ -45,6 +47,9 @@ def generate_context(
     listed = dict(list(active.items())[:MAX_ACTIVE_FILES])
     active_cards = _load_cards(repo_path, slug, meta, git_state,
                                [f for f, status in listed.items() if status != "deleted"])
+
+    if task is not None:
+        sections.append(_build_matches(repo_path, slug, meta, git_state, task, full=include_related))
 
     if include_workset:
         # Only inline full source when --full is requested
@@ -95,6 +100,35 @@ def _load_cards(repo_path: str, slug: str, meta: RepoMeta, git_state: GitState,
         store = CardStore(slug)
         cards = {f: store.get(f) for f in rel_paths}
     return {f: card for f, card in cards.items() if card}
+
+
+def _build_matches(repo_path: str, slug: str, meta: RepoMeta, git_state: GitState,
+                   task: str, full: bool = False) -> str:
+    lines = [f"# Likely Files For: {_one_line(task)}", ""]
+    terms = task_terms(task)
+    if not terms:
+        return "\n".join(lines + ["*No words to search for. Name what the code is about.*\n"])
+    with CardStore(slug) as store:
+        matches = find_files(store, task)
+    # Read again: the store can be behind when its folder is read-only
+    cards = _load_cards(repo_path, slug, meta, git_state, [card.rel_path for card, _ in matches])
+    matches = [(cards[card.rel_path], why) for card, why in matches if card.rel_path in cards]
+    if not matches:
+        return "\n".join(lines + ["*No file, function or class name matches. Try other words.*\n"])
+
+    for card, why in matches:
+        lines.append(f"### {_one_line(card.rel_path)} ({card.lines} lines)")
+        lines.append(f"Matches: {_one_line(', '.join(why))}")
+        if full:
+            lines += ["", render_card(card)]
+        else:
+            for label, names, limit in (("Functions", card.functions, 8), ("Classes", card.classes, 5)):
+                # The ones that match first, they are what was asked for
+                names = sorted(names, key=lambda n: not set(terms) & set(words(n.split("(")[0])))
+                if names:
+                    lines.append(f"{label}: {', '.join(names[:limit])}")
+        lines.append("")
+    return "\n".join(lines)
 
 
 def _build_workset(repo_path: str, slug: str, meta: RepoMeta, git_state: GitState,

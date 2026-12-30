@@ -67,10 +67,13 @@ To remove it, run `bash uninstall.sh`. Add `--purge` to delete the indexed data 
 
 ```bash
 scout context                 # what you're working on + repo map
+scout context --for "rate limit the login endpoint"   # start with the files that match a task
 scout context --full          # full source of active files + cards for related ones
 scout context --tree-only     # just the repo map
 scout context --workset-only  # just what you're working on
 ```
+
+`--for` is for work you haven't started yet, when git has nothing to go on. It lists up to 10 files whose names, functions, classes or imports match your words, and says why. It matches words, not meaning: "rate limit" finds `rateLimit()` but not `throttle()`.
 
 ### Cards
 

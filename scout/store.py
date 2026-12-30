@@ -89,6 +89,13 @@ class CardStore:
         cards = self._cards("SELECT body FROM cards WHERE rel_path = ?", _key(rel_path))
         return cards[0] if cards else None
 
+    def mentioning(self, texts: list[str]) -> tuple[list[Card], int]:
+        """Cards that hold any of the texts, ignoring case, and the number of all cards."""
+        patterns = [f"%{json.dumps(t)[1:-1]}%" for t in texts]
+        where = " OR ".join(["body LIKE ?"] * len(patterns))
+        rows = self._rows("SELECT count(*) FROM cards")
+        return self._cards(f"SELECT body FROM cards WHERE {where}", *patterns), rows[0][0] if rows else 0
+
     def stamps(self, rel_paths: Iterable[str] | None = None) -> dict[str, tuple]:
         """rel_path -> (mtime_ns, size, source_hash), for some cards or for all."""
         sql = "SELECT rel_path, mtime_ns, size, source_hash FROM cards"
