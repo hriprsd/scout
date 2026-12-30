@@ -10,12 +10,14 @@ from pathlib import Path
 
 from scout import __version__
 from scout.config import (
-    RepoMeta, repo_slug, repo_dir, cards_dir,
+    RepoMeta, repo_slug, repo_dir,
     save_meta, load_meta, resolve_slug,
 )
-from scout.card import generate_card, collect_files, load_card, render_card
+from scout.card import RefreshResult, collect_files, is_fresh, render_card, warm_repo
 from scout.context import generate_context
 from scout.git import get_git_state
+from scout.store import CardStore, warn_once
+from scout.sync import install_hooks, record_baseline, regenerate_card, sync, sync_lock
 from scout.tree import generate_tree, generate_dir_cards
 
 BANNER = """\
@@ -75,6 +77,10 @@ def main(argv: list[str] | None = None) -> None:
     p_tree = sub.add_parser("tree", help="Show repository map (L1 directory summaries)")
     p_tree.add_argument("path", nargs="?", default=".")
 
+    # sync
+    p_sync = sub.add_parser("sync", help="Update cards for changed files (run by the git hooks)")
+    p_sync.add_argument("path", nargs="?", default=".")
+
     args = parser.parse_args(argv)
 
     if args.command is None:
@@ -90,6 +96,7 @@ def main(argv: list[str] | None = None) -> None:
         "gc": cmd_gc,
         "ls": cmd_ls,
         "tree": cmd_tree,
+        "sync": cmd_sync,
     }
     commands[args.command](args)
 
@@ -115,7 +122,6 @@ def cmd_init(args: argparse.Namespace) -> None:
         meta = RepoMeta(path=repo_path, slug=slug)
         rdir = repo_dir(slug)
         rdir.mkdir(parents=True, exist_ok=True)
-        cards_dir(slug).mkdir(parents=True, exist_ok=True)
         save_meta(slug, meta)
         _install_hooks(repo_path)
 
@@ -135,22 +141,9 @@ def cmd_init(args: argparse.Namespace) -> None:
     _err(f"{len(initialized)} repo(s) initialized.")
 
     if args.warm:
-        _err("")
         for repo_path in initialized:
-            slug, meta = resolve_slug(repo_path)
-            files = collect_files(repo_path, meta.ignore_patterns)
-            _err(f"Warming {Path(repo_path).name} ({len(files)} files)...")
-            generated = 0
-            start = time.time()
-            for rel_path in files:
-                card = generate_card(repo_path, slug, rel_path)
-                if card and card.generated_at >= start:
-                    generated += 1
-            elapsed = time.time() - start
-            meta.card_count = len(files)
-            meta.last_warm = time.strftime("%Y-%m-%dT%H:%M:%S")
-            save_meta(slug, meta)
-            _err(f"  {generated} cards in {elapsed:.1f}s")
+            _err("")
+            cmd_warm(argparse.Namespace(path=repo_path, force=False))
     elif len(initialized) == 1:
         _err("Next: scout warm")
     else:
@@ -188,67 +181,68 @@ def cmd_warm(args: argparse.Namespace) -> None:
     slug, meta = resolve_slug(repo_path)
     repo_path = meta.path
 
-    files = collect_files(repo_path, meta.ignore_patterns)
-    total = len(files)
+    _err(f"Warming {Path(repo_path).name}...")
 
-    if total == 0:
+    def show_progress(done: int, total: int) -> None:
+        sys.stderr.write(f"\r  [{done}/{total}]")
+
+    # Read before warming, so that whatever changes meanwhile is caught by the next sync
+    git_state = get_git_state(repo_path)
+    start = time.time()
+    result = warm_repo(
+        repo_path, slug, meta.ignore_patterns, force=args.force, progress=show_progress,
+    )
+    elapsed = time.time() - start
+    sys.stderr.write("\n")
+
+    if result == RefreshResult():
         _err("No supported files found.")
         return
 
-    _err(f"Warming {total} files...")
-
-    generated = 0
-    cached = 0
-    failed = 0
-    start = time.time()
-
-    for i, rel_path in enumerate(files):
-        card = generate_card(repo_path, slug, rel_path, force=args.force)
-        if card:
-            if card.generated_at >= start:
-                generated += 1
-            else:
-                cached += 1
-        else:
-            failed += 1
-
-        if (i + 1) % 100 == 0 or i + 1 == total:
-            sys.stderr.write(f"\r  [{i + 1}/{total}] {generated} new, {cached} cached, {failed} skipped")
-
-    elapsed = time.time() - start
-    sys.stderr.write("\n")
     _err(f"Done in {elapsed:.1f}s")
-    _err(f"  Generated: {generated}")
-    _err(f"  Cached:    {cached}")
-    _err(f"  Skipped:   {failed}")
+    _err(f"  Generated: {result.generated}")
+    _err(f"  Cached:    {result.cached}")
+    _err(f"  Removed:   {result.removed}")
+    _err(f"  Skipped:   {result.skipped}")
 
-    meta.card_count = generated + cached
+    if not result.saved:
+        return  # the store has said why
+
+    record_baseline(slug, git_state)
+    meta.card_count = result.generated + result.cached
     meta.last_warm = time.strftime("%Y-%m-%dT%H:%M:%S")
-    meta.branch = get_git_state(repo_path).branch
-    save_meta(slug, meta)
+    meta.branch = git_state.branch
+    try:
+        save_meta(slug, meta)
+    except OSError as e:
+        warn_once(slug, f"cannot write to {repo_dir(slug)}: {e}")
 
 
 def cmd_card(args: argparse.Namespace) -> None:
     repo_path = str(Path(args.repo_path).resolve())
     slug, meta = resolve_slug(repo_path)
     repo_path = meta.path
-    file_path = args.file_path
+    file_path = _find_in_repo(repo_path, args.file_path)
+    if file_path is None:
+        _err(f"File not in repo: {args.file_path}")
+        raise SystemExit(1)
 
-    abs_file = Path(repo_path) / file_path
-    if not abs_file.exists():
-        abs_file = Path(file_path).resolve()
-        try:
-            file_path = str(abs_file.relative_to(repo_path))
-        except ValueError:
-            _err(f"File not in repo: {file_path}")
-            raise SystemExit(1)
-
-    c = generate_card(repo_path, slug, file_path, force=True)
+    c = regenerate_card(repo_path, slug, file_path)
     if c:
         print(render_card(c))
     else:
         _err(f"Could not generate card for: {file_path}")
         raise SystemExit(1)
+
+
+def _find_in_repo(repo_path: str, file_path: str) -> str | None:
+    """Resolve a path that is absolute or relative to the current directory or the repo."""
+    root = Path(repo_path).resolve()
+    for base in (Path.cwd(), root):
+        path = (base / file_path).resolve()
+        if path.is_file() and path.is_relative_to(root):
+            return path.relative_to(root).as_posix()
+    return None
 
 
 def cmd_context(args: argparse.Namespace) -> None:
@@ -262,6 +256,7 @@ def cmd_context(args: argparse.Namespace) -> None:
         include_workset=not args.tree_only,
         include_tree=not args.workset_only,
         include_related=args.full,
+        meta=meta,
     )
     print(output)
 
@@ -274,20 +269,12 @@ def cmd_status(args: argparse.Namespace) -> None:
     files = collect_files(repo_path, meta.ignore_patterns)
     total_files = len(files)
 
-    cdir = cards_dir(slug)
-    total_cards = len(list(cdir.rglob("*.card.json"))) if cdir.exists() else 0
+    with CardStore(slug) as store:
+        stamps = store.stamps()
+    total_cards = len(stamps)
 
-    stale = 0
-    fresh = 0
-    from scout.hash import file_hash
-    for rel_path in files:
-        c = load_card(slug, rel_path)
-        if c is None:
-            stale += 1
-        elif c.source_hash != file_hash(Path(repo_path) / rel_path):
-            stale += 1
-        else:
-            fresh += 1
+    fresh = sum(is_fresh(repo_path, rel_path, stamps.get(rel_path)) for rel_path in files)
+    stale = total_files - fresh
 
     git_state = get_git_state(repo_path)
     coverage = f"{fresh / total_files * 100:.0f}%" if total_files else "N/A"
@@ -314,37 +301,22 @@ def cmd_gc(args: argparse.Namespace) -> None:
     slug, meta = resolve_slug(repo_path)
     repo_path = meta.path
 
-    cdir = cards_dir(slug)
-    if not cdir.exists():
-        _err("No cards directory found.")
-        return
+    with CardStore(slug) as store:
+        stale = [
+            rel_path for rel_path in sorted(store.stamps())
+            if not os.path.isfile(os.path.join(repo_path, rel_path))
+        ]
+        if args.dry_run:
+            for rel_path in stale:
+                _err(f"  Would remove: {rel_path}")
+        elif stale and not store.write(deleted=stale):
+            return  # the store has said why
 
-    removed = 0
-    for card_file in cdir.rglob("*.card.json"):
-        rel = os.path.relpath(card_file, cdir)
-        source_rel = rel.removesuffix(".card.json")
-        source_abs = Path(repo_path) / source_rel
-
-        if not source_abs.exists():
-            if args.dry_run:
-                _err(f"  Would remove: {source_rel}")
-            else:
-                card_file.unlink()
-            removed += 1
-
-    if removed:
+    if stale:
         action = "Would remove" if args.dry_run else "Removed"
-        _err(f"{action} {removed} stale card(s)")
+        _err(f"{action} {len(stale)} stale card(s)")
     else:
         _err("No stale cards found.")
-
-    if not args.dry_run:
-        for dirpath, dirnames, filenames in os.walk(cdir, topdown=False):
-            if not filenames and not dirnames:
-                try:
-                    Path(dirpath).rmdir()
-                except OSError:
-                    pass
 
 
 def cmd_ls(args: argparse.Namespace) -> None:
@@ -358,36 +330,20 @@ def cmd_tree(args: argparse.Namespace) -> None:
     repo_path = str(Path(args.path).resolve())
     slug, meta = resolve_slug(repo_path)
     repo_path = meta.path
+    sync(repo_path, slug, meta)
     print(generate_tree(slug, repo_path))
 
 
-def _install_hooks(repo_path: str) -> None:
-    hooks_dir = Path(repo_path) / ".git" / "hooks"
-    if not hooks_dir.exists():
-        return
+def cmd_sync(args: argparse.Namespace) -> None:
+    slug, meta = resolve_slug(str(Path(args.path).resolve()))
+    with sync_lock(slug) as free:
+        if free:  # else a rebase would pile up one sync per commit
+            sync(meta.path, slug, meta)
 
-    hook_script = """#!/usr/bin/env bash
-# scout: refresh cards for changed files
-if command -v scout &> /dev/null; then
-    changed=$(git diff --name-only HEAD~1 HEAD 2>/dev/null)
-    if [ -n "$changed" ]; then
-        for f in $changed; do
-            scout card "$f" --path "$(git rev-parse --show-toplevel)" > /dev/null 2>&1 &
-        done
-    fi
-fi
-"""
-    for hook_name in ["post-commit", "post-checkout", "post-merge"]:
-        hook_path = hooks_dir / hook_name
-        if hook_path.exists():
-            content = hook_path.read_text()
-            if "scout" in content:
-                continue
-            content += f"\n{hook_script}"
-            hook_path.write_text(content)
-        else:
-            hook_path.write_text(hook_script)
-            hook_path.chmod(0o755)
+
+def _install_hooks(repo_path: str) -> None:
+    for line in install_hooks(repo_path):
+        _err(line)
 
 
 def _err(msg: str) -> None:

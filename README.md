@@ -43,13 +43,13 @@ You shouldn't need a vector database to tell an LLM where your auth middleware l
 
 ## How Scout works
 
-Scout generates a **card** for every source file: a compact summary (~50 tokens) containing the file's purpose, public API, function signatures, imports, and types. Cards are content-addressed (keyed by SHA-256 of the source). If the file hasn't changed, the card is valid forever. No recomputation.
+Scout generates a **card** for every source file: a compact summary (~50 tokens) containing the file's purpose, public API, function signatures, imports, and types. Each card records the SHA-256 of the source it was made from, so a file is only parsed again when its content changes.
 
 Context is served in three tiers:
 
 | Tier | What | Token cost |
 |------|------|-----------|
-| **L0 - Working set** | Full content of files you're actively changing, inferred from git | 1-10K |
+| **L0 - Working set** | Fresh cards for the files you're changing, inferred from git. Full source with `--full` | 1-10K |
 | **L1 - Repo map** | One-line summary per directory | 0.5-2K |
 | **L2 - File cards** | Per-file cards with signatures and exports | ~50 per file |
 
@@ -60,9 +60,9 @@ For a 29-file repo, `scout context` produces ~84 tokens. The raw files are ~9M t
 | | Scout | Cursor / Windsurf | Continue.dev | Aider repo-map | Repomix / code2prompt |
 |---|---|---|---|---|---|
 | **Dependencies** | Zero | Proprietary IDE | LanceDB, transformers.js, embedding model | In-process, pip install | CLI, npm |
-| **Infrastructure** | None. Flat files on disk | Cloud vector DB | Local vector DB | SQLite | None |
+| **Infrastructure** | None. One SQLite file per repo | Cloud vector DB | Local vector DB | SQLite | None |
 | **Platform lock** | None. Any tool reads the output | Cursor only | VS Code / JetBrains | Aider only | Any (but no persistence) |
-| **Persistence** | Content-addressed cards, survives anything | Cloud-synced | Local DB, rebuilds on corruption | SQLite cache | Regenerated from scratch every time |
+| **Persistence** | Local cache, checked against git on every run | Cloud-synced | Local DB, rebuilds on corruption | SQLite cache | Regenerated from scratch every time |
 | **Token efficiency** | Hierarchical: L0 + L1 + L2 on demand | Top-k chunk retrieval | Top-k chunk retrieval | Flat ranked list, 1K budget | Full repo dump |
 | **Intent awareness** | Git-native: branch, diff, log, mtime | Editor state (requires IDE) | Current file + query | Conversation context | None |
 | **Privacy** | Fully local, nothing leaves your machine | Embeddings sent to cloud | Local (unless using cloud embeddings) | Local | Local |
@@ -75,7 +75,7 @@ For a 29-file repo, `scout context` produces ~84 tokens. The raw files are ~9M t
 
 **Intent from git, not editor plugins.** Scout reads `git diff`, `git log`, and `git branch` to figure out what you're working on. Switch editors, switch tools, the context stays accurate. No plugin required.
 
-**Content-addressed, not time-based.** Cursor re-syncs every 3-10 minutes. Continue reindexes in background. Scout checks the file hash. Unchanged file = valid card. Zero wasted compute.
+**Checked on every run, not on a timer.** Cursor re-syncs every 3-10 minutes. Continue reindexes in background. Scout asks git what changed each time you run it and rebuilds only those cards, so the map matches your files even after a branch switch.
 
 **Hierarchical, not all-or-nothing.** Other tools either give you everything (Repomix) or a flat top-k ranking (embedding tools). Scout gives the LLM a table of contents first (L1), then details on demand (L2), then full source only for files being edited (L0). The LLM decides what depth it needs.
 
@@ -120,9 +120,9 @@ scout init ~/projects --scan --warm       # discover + immediately generate card
 | Flag | What it does |
 |------|-------------|
 | `--scan` | Instead of treating the path as a repo, scan it for child directories that contain `.git`. Useful for indexing all repos under a parent folder in one shot. |
-| `--warm` | Run `scout warm` on each repo immediately after init. Without this, repos are registered but cards aren't generated until you run `scout warm` separately. |
+| `--warm` | Run `scout warm` on each repo immediately after init. Without this, cards are generated the first time you run `scout warm`, `scout context` or `scout tree`. |
 
-Installs lightweight git hooks (post-commit, post-checkout, post-merge) that keep cards fresh automatically. Hooks are local to `.git/hooks/` and don't affect other developers.
+Installs small git hooks (post-commit, post-checkout, post-merge) that update cards in the background. They are optional: `scout context` always checks for changes itself, the hooks only make it faster. They only ever go into the repo's own `.git/hooks/`. If `core.hooksPath` points somewhere else (husky, for example), Scout leaves that folder alone and works without hooks.
 
 ### `scout warm`
 
@@ -134,18 +134,18 @@ scout warm path/to/repo   # specific repo
 scout warm --force        # regenerate all cards, ignoring cache
 ```
 
-**How warm works:** Scout walks every supported source file in the repo, computes its SHA-256 hash, and checks if a card already exists with that hash. If so, the card is skipped (cache hit). If not, it parses the file, extracts structure (imports, exports, functions, classes, types), and writes a `.card.json`. This makes warm fully incremental. Only changed files are re-processed.
+**How warm works:** Scout lists the repo's files with git, so `.gitignore` is respected. Files whose size and modification time match the last run are skipped, the rest are hashed, and a file with a new hash is parsed for its structure (imports, exports, functions, classes, types). Cards of files that no longer exist are removed.
 
 | Flag | What it does |
 |------|-------------|
 | `--force` | Ignore the content hash cache and regenerate every card. Useful if you change scout versions or want a clean slate. |
 
 **When to warm:**
-- After `scout init` (first time)
-- After pulling a large update (`git pull` with many changed files)
-- You generally don't need to warm manually after that. Git hooks refresh cards on commit/checkout/merge automatically.
+- After `scout init`, if you want the first `scout context` to be instant
+- You don't need it after that. `scout context` and `scout tree` pick up edits, new and deleted files, and branch switches on their own.
+- Run it after changes that `git status` does not report: sparse-checkout settings, `git submodule update --init`, or edits to `assume-unchanged` files.
 
-Typical performance: **200 files in ~0.2 seconds**.
+Typical performance: **1,500 files in 0.3 seconds, 25,000 files in 4 seconds** the first time.
 
 ### `scout context`
 
@@ -229,17 +229,21 @@ scout gc                # prune stale cards
 scout gc --dry-run      # preview what would be removed
 ```
 
+### `scout sync`
+
+Update cards for files that changed since the last run. The git hooks run this, you don't need to.
+
 ## How it works internally
 
 1. **Parsing**: Regex-based extraction of imports, exports, function signatures, class definitions, and types. Covers Python, TypeScript/JavaScript, Go, Rust, Java, Ruby, and 20+ other languages. Tree-sitter integration planned.
 
-2. **Card generation**: Each file gets a `.card.json` stored in `~/.scout/repos/<slug>/cards/`, mirroring the repo's directory structure. Cards contain structured metadata, not prose.
+2. **Card generation**: Each file gets a card with structured metadata, not prose. A repo's cards live in one SQLite file, `~/.scout/repos/<slug>/cards.db`. It's only a cache: delete it and Scout builds it again.
 
-3. **Content addressing**: Each card records the SHA-256 hash of its source file. On `scout warm`, unchanged files are skipped instantly. On `scout context`, stale cards are noted but still usable.
+3. **Staying fresh**: Scout remembers the commit and the uncommitted files its cards were made from. `scout context` and `scout tree` ask git what differs from that and rebuild those cards before printing anything.
 
-4. **Intent inference**: `scout context` reads git state (staged changes, unstaged changes, recent commits, branch name) to determine what you're working on and includes full source for active files.
+4. **Intent inference**: `scout context` reads git state (staged, unstaged and new files, recent commits, branch name) to determine what you're working on. It lists up to 40 active files with their cards, or their full source with `--full`.
 
-5. **Git hooks**: `scout init` installs lightweight post-commit/checkout/merge hooks that refresh cards for changed files in the background.
+5. **Git hooks**: `scout init` installs post-commit/checkout/merge hooks that run one `scout sync` in the background.
 
 ## Storage
 
@@ -251,16 +255,10 @@ Everything lives in `~/.scout/`:
   repos/
     my-app-a1b2c3/
       meta.json               # repo path, last warm, branch
-      cards/
-        src/
-          auth/
-            middleware.ts.card.json
-            session.ts.card.json
-          api/
-            routes.ts.card.json
+      cards.db                # one row per file
 ```
 
-Cards for a 29-file repo: **124KB**. That's 0.03% of the repo size. For a 1000-file repo, expect ~4MB.
+For scale: 1,500 files take 0.8 MB, 25,000 files take 14 MB.
 
 ## Supported languages
 
@@ -302,7 +300,7 @@ bash uninstall.sh --purge      # remove scout AND all indexed data
 bash uninstall.sh --dry-run    # preview what would be removed
 ```
 
-This removes the venv, the symlink, and cleans scout hooks from any registered repos. Your indexed cards in `~/.scout/repos/` are kept unless you pass `--purge`.
+This removes the venv, the symlink, and cleans scout hooks from the `.git/hooks` folder of registered repos. Your indexed cards in `~/.scout/repos/` are kept unless you pass `--purge`.
 
 ## Benchmarks
 
@@ -328,9 +326,9 @@ Measured on Apple M4 Pro. Scout vs [Repomix](https://github.com/yamadashy/repomi
 
 | Metric | Scout | Repomix | Repomix --compress |
 |--------|------:|--------:|-------------------:|
-| **Output size** | 4.7 KB (~1.2K tokens) | 23.9 MB (~6.0M tokens) | 19.2 MB (~4.8M tokens) |
-| **Generation time** | 0.75s | 3.04s | 2.18s |
-| **Token reduction** | **1x (baseline)** | **~5,000x larger** | **~4,000x larger** |
+| **Output size** | 5.3 KB (~1.3K tokens) | 23.9 MB (~6.0M tokens) | 19.2 MB (~4.8M tokens) |
+| **Generation time** | 0.92s | 3.04s | 2.18s |
+| **Token reduction** | **1x (baseline)** | **~4,500x larger** | **~3,600x larger** |
 
 ### Incremental updates (1 file changed)
 
@@ -344,9 +342,7 @@ Measured on Apple M4 Pro. Scout vs [Repomix](https://github.com/yamadashy/repomi
 
 | Repo | Scout | Repomix |
 |------|------:|--------:|
-| Flask | 476 KB | 0 (no index) |
-| Express | 636 KB | 0 (no index) |
-| FastAPI | 11 MB | 0 (no index) |
+| FastAPI | 1.8 MB | 0 (no index) |
 
 Scout trades a small amount of disk space for dramatically fewer tokens and faster incremental updates. The index pays for itself immediately -- even one LLM call with Repomix's output costs more than Scout's entire index on disk.
 
@@ -354,9 +350,9 @@ Scout trades a small amount of disk space for dramatically fewer tokens and fast
 
 Fewer tokens doesn't mean less useful. Scout's context is structurally complete -- the LLM gets the same navigational information in a fraction of the space.
 
-**Context window limits.** Repomix output for Flask (296K tokens) doesn't fit in GPT-4o (128K) or Claude (200K). FastAPI at ~6M tokens doesn't fit in any model. Scout output is always under 8K tokens -- fits everywhere.
+**Context window limits.** Repomix output for Flask (296K tokens) doesn't fit in GPT-4o (128K) or Claude (200K). FastAPI at ~6M tokens doesn't fit in any model. Scout output grows with the number of directories, not the amount of code: ~1.3K tokens for FastAPI, ~14K for the largest repo tested (27,000 files).
 
-**Intent awareness.** Scout reads your git state and tells the LLM what you're working on. Active files get full source. Everything else gets a one-line directory summary. Repomix dumps all files equally regardless of what you're doing.
+**Intent awareness.** Scout reads your git state and tells the LLM what you're working on. Active files get their signatures, or full source with `--full`. Everything else gets a one-line directory summary. Repomix dumps all files equally regardless of what you're doing.
 
 **Signal density.** For a single file like Flask's `helpers.py` (684 lines): Scout's card is 358 tokens (signatures, imports, exports). Repomix default is 6,160 tokens (full source). 17x more tokens for the same navigational value. The LLM doesn't need to read every line to know what `flash()` does.
 

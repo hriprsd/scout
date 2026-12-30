@@ -10,6 +10,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Bump whenever parser output changes, so cached cards get rebuilt.
+PARSER_VERSION = 2
+
 LANGUAGE_MAP: dict[str, str] = {
     ".py": "python", ".pyi": "python",
     ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
@@ -100,23 +103,48 @@ def parse_file(path: Path, content: str | None = None) -> ParseResult | None:
     return result
 
 
+# How far to look for the end of a signature, in characters. FastAPI.__init__
+# documents its parameters inline and needs about 30,000.
+_MAX_SIGNATURE = 50_000
+
+_PY_STRING = (
+    r'"""(?:\\.|[^\\])*?"""'
+    r"|'''(?:\\.|[^\\])*?'''"
+    # A plain string that is never closed ends with its line
+    r'|"(?:\\.|[^"\\\n])*"?'
+    r"|'(?:\\.|[^'\\\n])*'?"
+)
+
+# Strings and comments come first, so nothing inside them counts as a bracket.
+# Group 1 is the start of another definition.
+_PY_TOKEN = re.compile(
+    _PY_STRING + r"|#[^\n]*|\\\n"
+    r"|(\n[ \t]*(?:async[ \t]+)?(?:def|class)\b)"
+    r"|[()\[\]{}:\n]",
+    re.DOTALL,
+)
+
+# Group 1 is a string, anything else is a run of line breaks and comments.
+_PY_LINE_BREAK = re.compile(
+    rf"({_PY_STRING})|(?:[ \t]*(?:#[^\n]*|\\)?\n)+[ \t]*", re.DOTALL,
+)
+
+
 def _parse_python(lines: list[str], r: ParseResult) -> None:
+    source = "\n".join(lines)
+    line_start = 0
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("import "):
             r.imports.append(stripped.split("#")[0].strip())
         elif stripped.startswith("from ") and "import" in stripped:
             r.imports.append(stripped.split("#")[0].strip())
-        elif re.match(r"^def\s+(\w+)", stripped):
-            m = re.match(r"^def\s+(\w+)\s*\(([^)]*)\)", stripped)
+        elif re.match(r"^(async\s+)?def\s+(\w+)", stripped):
+            m = re.match(r"^(async\s+)?def\s+(\w+)\s*\(", stripped)
             if m:
-                name, params = m.group(1), m.group(2)
-                ret = ""
-                ret_match = re.search(r"->\s*(.+?):", stripped)
-                if ret_match:
-                    ret = f" -> {ret_match.group(1).strip()}"
-                sig = f"{name}({_truncate_params(params)}){ret}"
-                r.functions.append(sig)
+                name = m.group(2)
+                params_start = line_start + line.index("(") + 1
+                r.functions.append(name + _python_signature(source, params_start))
                 if not line.startswith(" ") and not line.startswith("\t"):
                     r.exports.append(name)
         elif re.match(r"^class\s+(\w+)", stripped):
@@ -139,6 +167,53 @@ def _parse_python(lines: list[str], r: ParseResult) -> None:
             if match:
                 names = re.findall(r"['\"](\w+)['\"]", match.group(1))
                 r.exports = names
+        line_start += len(line) + 1
+
+
+def _python_signature(source: str, start: int) -> str:
+    """Parameters and return annotation. The parameters begin at start."""
+    close = _find_outside_brackets(source, start, ")")
+    if close < 0:
+        return "(...)"
+    params = _join_python_lines(source[start:close]).rstrip(", ")
+    ret = ""
+    end = _find_outside_brackets(source, close + 1, ":\n")
+    if end >= 0 and source[end] == ":":
+        annotation = _join_python_lines(source[close + 1:end])
+        if annotation.startswith("->"):
+            ret = f" -> {annotation[2:].strip()}"
+    return f"{_truncate_params(f'({params})')}{ret}"
+
+
+def _find_outside_brackets(source: str, start: int, stops: str) -> int:
+    """Index of the first stop character outside brackets, strings and comments.
+
+    Returns -1 if another definition starts first, or nothing is in reach.
+    """
+    depth = 0
+    for m in _PY_TOKEN.finditer(source, start, start + _MAX_SIGNATURE):
+        token = m.group()
+        if m.group(1):
+            break
+        if depth == 0 and token in stops:
+            return m.start()
+        if token in "([{":
+            depth += 1
+        elif token in ")]}":
+            depth -= 1
+    return -1
+
+
+def _join_python_lines(source: str) -> str:
+    """Put source on one line, dropping comments and padding inside brackets."""
+    def join(m: re.Match) -> str:
+        if m.group(1):
+            return re.sub(r"\s*\n\s*", " ", m.group(1))
+        before = source[m.start() - 1:m.start()]
+        after = source[m.end():m.end() + 1]
+        return "" if before in "([{" or after in ")]}" else " "
+
+    return _PY_LINE_BREAK.sub(join, source).strip()
 
 
 def _parse_typescript(lines: list[str], r: ParseResult) -> None:
@@ -186,7 +261,7 @@ def _parse_typescript(lines: list[str], r: ParseResult) -> None:
         elif re.match(r"^const\s+(\w+)\s*=\s*(async\s+)?\(", stripped):
             m = re.match(r"^const\s+(\w+)\s*=\s*(async\s+)?\(([^)]*)\)", stripped)
             if m:
-                r.functions.append(f"{m.group(1)}({_truncate_params(m.group(3))})")
+                r.functions.append(f"{m.group(1)}{_truncate_params(m.group(3))}")
 
 
 def _parse_go(lines: list[str], r: ParseResult) -> None:
@@ -281,7 +356,7 @@ def _parse_java(lines: list[str], r: ParseResult) -> None:
                 ret_type = m.group(3)
                 name = m.group(4)
                 params = m.group(5)
-                r.functions.append(f"{name}({_truncate_params(params)}): {ret_type}")
+                r.functions.append(f"{name}{_truncate_params(params)}: {ret_type}")
 
 
 def _parse_ruby(lines: list[str], r: ParseResult) -> None:
@@ -421,15 +496,43 @@ def _parse_generic(lines: list[str], r: ParseResult) -> None:
                 r.exports.append(m.group(1))
 
 
+_CLOSERS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+
+# Strings count as one token. A quote after & or < is a Rust lifetime, and < or >
+# in "<-", "->", "=>" or a comparison is not a bracket.
+_NESTING = re.compile(
+    r'"(?:\\.|[^"\\])*"'
+    r"|(?<![&<])'(?:\\.|[^'\\])*'"
+    r"|[()\[\]{},]|<(?![-<=\s])|(?<![-=\s])>"
+)
+
+
 def _truncate_params(params: str) -> str:
     if not params:
         return "()"
     params = params.strip()
-    if not params.startswith("("):
+    if not (params.startswith("(") and params.endswith(")")):
         params = f"({params})"
-    if len(params) > 80:
-        return params[:77] + "...)"
-    return params
+    if len(params) <= 80:
+        return params
+
+    # Cut after the last whole parameter that fits. If even the first is too
+    # long, cut inside it and close what is still open.
+    cut, whole, closers = 75, 0, ""
+    for m in _NESTING.finditer(params):
+        token = m.group()
+        if m.end() > cut:
+            cut = min(cut, m.start())
+            break
+        if token in _CLOSERS:
+            closers = _CLOSERS[token] + closers
+        elif closers.startswith(token):
+            closers = closers[1:]
+        elif token == "," and len(closers) == 1:
+            whole = m.end()
+    if whole:
+        return f"{params[:whole]} ...)"
+    return f"{params[:cut]}...{closers}"
 
 
 _PARSERS: dict[str, callable] = {

@@ -22,7 +22,7 @@ Most LLMs have hard context limits. If your repo context doesn't fit, the tool i
 
 **Scout output fits?**
 
-| Model | Flask (680 tokens) | Express (686 tokens) | FastAPI (1.2K tokens) |
+| Model | Flask (680 tokens) | Express (686 tokens) | FastAPI (1.3K tokens) |
 |-------|:------------------:|:--------------------:|:---------------------:|
 | GPT-4o (128K) | Yes | Yes | Yes |
 | Claude Sonnet (200K) | Yes | Yes | Yes |
@@ -191,7 +191,7 @@ Scout's content-addressed cards mean unchanged files are never reprocessed. The 
 
 | Capability | Scout | Repomix |
 |---|---|---|
-| Fits in any model's context window | Always (under 8K tokens) | Often doesn't fit |
+| Fits in any model's context window | Yes in every repo tested (14K tokens at most) | Often doesn't fit |
 | Knows what you're working on | Yes (git state) | No |
 | Progressive detail levels | L0 / L1 / L2 / full source | All or nothing |
 | Per-file signal density | ~358 tokens (signatures + API) | ~6,160 tokens (full source) |

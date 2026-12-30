@@ -24,6 +24,9 @@ classifiers = [
 ]
 dependencies = []
 
+[project.optional-dependencies]
+dev = ["pytest"]
+
 [project.urls]
 Homepage = "https://github.com/hriprsd/scout"
 Repository = "https://github.com/hriprsd/scout"
@@ -34,3 +37,6 @@ scout = "scout.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["scout*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

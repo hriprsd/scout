@@ -8,8 +8,8 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from scout.card import Card, load_card
-from scout.config import cards_dir
+from scout.card import Card
+from scout.store import CardStore
 
 # Top-level dirs that get a single collapsed line
 _COLLAPSED_DIRS = {
@@ -213,24 +213,14 @@ def _collapse_sibling_groups(
 
 
 def generate_tree(slug: str, repo_path: str) -> str:
-    cdir = cards_dir(slug)
-    if not cdir.exists():
-        return "No cards generated yet. Run: scout warm"
-
     cards_by_dir: dict[str, list[Card]] = defaultdict(list)
 
-    for card_file in cdir.rglob("*.card.json"):
-        rel = os.path.relpath(card_file, cdir)
-        card_rel_path = rel.removesuffix(".card.json")
-        card = load_card(slug, card_rel_path)
-        if card:
-            dir_path = str(Path(card.rel_path).parent)
-            if dir_path == ".":
-                dir_path = "(root)"
-            cards_by_dir[dir_path].append(card)
+    with CardStore(slug) as store:
+        for card in store.all():
+            cards_by_dir[os.path.dirname(card.rel_path) or "(root)"].append(card)
 
     if not cards_by_dir:
-        return "No cards found."
+        return "No cards generated yet. Run: scout warm"
 
     lines = ["# Repository Map\n"]
 
@@ -306,13 +296,13 @@ def generate_tree(slug: str, repo_path: str) -> str:
         # Show depth-2 directories as indented lines.
         # Deeper dirs get folded into their depth-2 parent.
         depth2: dict[str, list[Card]] = defaultdict(list)
-        depth3_names: dict[str, set[str]] = defaultdict(set)
+        depth3: dict[str, dict[str, list[Card]]] = defaultdict(lambda: defaultdict(list))
         for d in dir_paths:
             parts = Path(d).parts
             if len(parts) >= 2:
                 key = str(Path(parts[0]) / parts[1])
                 if len(parts) >= 3:
-                    depth3_names[key].add(parts[2])
+                    depth3[key][parts[2]].extend(cards_by_dir[d])
             else:
                 key = d
             depth2[key].extend(cards_by_dir[d])
@@ -331,10 +321,11 @@ def generate_tree(slug: str, repo_path: str) -> str:
             if k != group_name
             and Path(k).name.lower() in _STRUCTURAL
         }
-        if structural and not non_structural:
+        promoted: set[str] = set()
+        if structural:
             # Collect source-only cards (skip test paths)
             src_cards_list = [
-                c for sk in structural for c in depth2[sk]
+                c for sk in sorted(structural) for c in depth2[sk]
                 if not _has_test_ancestor(c.rel_path)
             ]
             if src_cards_list and not summary:
@@ -342,34 +333,25 @@ def generate_tree(slug: str, repo_path: str) -> str:
                 detail = f" - {summary}" if summary else ""
                 lines[-1] = f"{group_name}/ ({total_files} files, {total_lines} lines){detail}"
             # Promote depth-3 children, skipping structural and test dirs
-            visible_subs: list[tuple[str, str, list[Card]]] = []
+            visible_subs: list[tuple[str, list[Card]]] = []
             for sk in sorted(structural):
-                for sub in sorted(depth3_names.get(sk, set())):
+                for sub in sorted(depth3[sk]):
                     if sub.lower() in _SKIP_SUBS or _is_test_dir(sub):
                         continue
-                    sub_prefix = str(Path(sk) / sub)
-                    sub_cards = [
-                        c for d in dir_paths
-                        if d.startswith(sub_prefix)
-                        for c in cards_by_dir[d]
-                    ]
-                    if sub_cards:
-                        visible_subs.append((sub, sub_prefix, sub_cards))
+                    visible_subs.append((sub, depth3[sk][sub]))
+                    promoted.add(sk)
             # Only show sub-lines if there's real variety
-            if len(visible_subs) > 1:
-                for sub, _, sub_cards in visible_subs:
+            if non_structural or len(visible_subs) > 1:
+                for sub, sub_cards in visible_subs:
                     sub_summary = _dir_summary(sub_cards, dir_name=sub)
                     sub_detail = f" - {sub_summary}" if sub_summary else ""
                     lines.append(f"  {sub}/ ({len(sub_cards)} files){sub_detail}")
-            continue
+            if not non_structural:
+                continue
 
-        # Detect homogeneous depth-2 children (problem_001..problem_800)
-        child_keys = [k for k in sorted(depth2.keys()) if k != group_name]
-        if non_structural:
-            child_keys = [
-                k for k in child_keys
-                if Path(k).name.lower() not in _STRUCTURAL or not non_structural
-            ]
+        # Detect homogeneous depth-2 children (problem_001..problem_800).
+        # A structural dir with nothing to promote is listed like its siblings.
+        child_keys = sorted(non_structural | (structural - promoted))
         collapsed_children = _collapse_depth2_children(child_keys, group_name)
 
         # Track symbols across siblings to dedupe codegen scaffolding
@@ -389,19 +371,22 @@ def generate_tree(slug: str, repo_path: str) -> str:
             child_key = child_entry
             child_cards = depth2[child_key]
             child_name = str(Path(child_key).relative_to(group_name))
-            sub_packages = depth3_names.get(child_key, set())
+            sub_packages = depth3[child_key]
             # Filter out structural and test dirs from sub-package names
             visible_pkgs = {
                 s for s in sub_packages
                 if s.lower() not in _SKIP_SUBS and not _is_test_dir(s)
             }
+            # Once siblings are listed, src/ has to be listed with them
+            listed_pkgs = sorted(visible_pkgs | {
+                s for s in sub_packages if s.lower() in _STRUCTURAL
+            })
             # If many sub-packages folded in, show their names
             # instead of symbols from one arbitrary sub-package
             if len(visible_pkgs) > 6:
-                names = sorted(visible_pkgs)[:8]
-                names_str = ", ".join(names)
-                if len(visible_pkgs) > 8:
-                    names_str += f", +{len(visible_pkgs) - 8} more"
+                names_str = ", ".join(listed_pkgs[:8])
+                if len(listed_pkgs) > 8:
+                    names_str += f", +{len(listed_pkgs) - 8} more"
                 lines.append(
                     f"  {child_name}/ ({len(child_cards)} files)"
                     f" [{names_str}]"
@@ -409,18 +394,12 @@ def generate_tree(slug: str, repo_path: str) -> str:
             elif len(visible_pkgs) > 3:
                 # Medium count: expand each sub-package with symbols
                 lines.append(f"  {child_name}/ ({len(child_cards)} files)")
-                for pkg in sorted(visible_pkgs):
-                    pkg_prefix = str(Path(child_key) / pkg)
-                    pkg_cards = [
-                        c for d in dir_paths
-                        if d.startswith(pkg_prefix)
-                        for c in cards_by_dir[d]
-                    ]
-                    if pkg_cards:
-                        pkg_summary = _dir_summary(pkg_cards, dir_name=pkg,
-                                                    exclude=codegen_symbols)
-                        pkg_detail = f" - {pkg_summary}" if pkg_summary else ""
-                        lines.append(f"    {pkg}/ ({len(pkg_cards)} files){pkg_detail}")
+                for pkg in listed_pkgs:
+                    pkg_cards = sub_packages[pkg]
+                    pkg_summary = _dir_summary(pkg_cards, dir_name=pkg,
+                                                exclude=codegen_symbols)
+                    pkg_detail = f" - {pkg_summary}" if pkg_summary else ""
+                    lines.append(f"    {pkg}/ ({len(pkg_cards)} files){pkg_detail}")
             else:
                 child_summary = _dir_summary(child_cards, dir_name=child_name,
                                               exclude=codegen_symbols)
@@ -600,25 +579,23 @@ def _find_entry_points(repo_path: str) -> list[str]:
 
 
 def generate_dir_cards(slug: str, dir_path: str) -> str:
-    cdir = cards_dir(slug)
-    target = cdir / dir_path
+    target = os.path.normpath(dir_path)
+    prefix = "" if target == "." else target + "/"
+    with CardStore(slug) as store:
+        cards = [c for c in store.all() if c.rel_path.startswith(prefix)]
 
-    if not target.exists():
+    if not cards:
         return f"No cards for {dir_path}/"
 
     lines = [f"# Cards: {dir_path}/\n"]
 
-    for card_file in sorted(target.rglob("*.card.json")):
-        rel = os.path.relpath(card_file, cdir)
-        card_rel_path = rel.removesuffix(".card.json")
-        card = load_card(slug, card_rel_path)
-        if card:
-            lines.append(f"### {card.rel_path}")
-            lines.append(f"{card.lines} lines | {card.language}")
-            if card.purpose:
-                lines.append(card.purpose)
-            if card.exports:
-                lines.append(f"Exports: {', '.join(card.exports[:5])}")
-            lines.append("")
+    for card in cards:
+        lines.append(f"### {card.rel_path}")
+        lines.append(f"{card.lines} lines | {card.language}")
+        if card.purpose:
+            lines.append(card.purpose)
+        if card.exports:
+            lines.append(f"Exports: {', '.join(card.exports[:5])}")
+        lines.append("")
 
     return "\n".join(lines)

@@ -67,7 +67,7 @@ Raw data: [results-2026-05-27.md](results-2026-05-27.md)
 |------|------:|--------:|-------------------:|---------------------------:|
 | Flask | ~680 | ~296K | ~227K | **436x** |
 | Express | ~686 | ~181K | ~58K | **264x** |
-| FastAPI | ~1.2K | ~6.0M | ~4.8M | **~5,000x** |
+| FastAPI | ~1.3K | ~6.0M | ~4.8M | **~4,500x** |
 
 ### Generation time
 
@@ -91,9 +91,7 @@ Scout only recomputes the card for the changed file. Repomix regenerates the ent
 
 | Repo | Scout | Repomix |
 |------|------:|--------:|
-| Flask | 476 KB | 0 |
-| Express | 636 KB | 0 |
-| FastAPI | 11 MB | 0 |
+| FastAPI | 1.8 MB | 0 |
 
 Scout's index is small and pays for itself immediately. A single LLM call with Repomix's full output costs far more (in tokens and money) than Scout's entire on-disk index.
 

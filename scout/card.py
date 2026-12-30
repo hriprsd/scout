@@ -6,91 +6,223 @@ to be concatenated directly into an LLM prompt.
 
 from __future__ import annotations
 
-import json
+import io
 import os
+import shutil
+import stat
 import time
-from dataclasses import dataclass, field, asdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from typing import Callable, Iterable
 
-from scout.config import cards_dir, repo_dir
-from scout.hash import file_hash
+from scout.config import cards_dir
+from scout.git import run_git, split_paths
+from scout.hash import content_hash, file_hash, read_source
 from scout.parser import parse_file, ParseResult, detect_language
+from scout.store import Card, CardStore
+
+# Files per thread pool task, and per write transaction
+_BATCH = 100
+# More made reading slower again, the threads fight over the GIL
+_WORKERS = 3
 
 
 @dataclass
-class Card:
-    rel_path: str
-    language: str
-    lines: int
-    source_hash: str
-    generated_at: float
-    purpose: str = ""
-    imports: list[str] = field(default_factory=list)
-    exports: list[str] = field(default_factory=list)
-    functions: list[str] = field(default_factory=list)
-    classes: list[str] = field(default_factory=list)
-    types: list[str] = field(default_factory=list)
-    constants: list[str] = field(default_factory=list)
-
-
-def card_path(slug: str, rel_path: str) -> Path:
-    return cards_dir(slug) / (rel_path + ".card.json")
+class RefreshResult:
+    generated: int = 0
+    cached: int = 0
+    removed: int = 0
+    skipped: int = 0
+    saved: bool = True  # False when the store did not take all of it
 
 
 def load_card(slug: str, rel_path: str) -> Card | None:
-    cp = card_path(slug, rel_path)
-    if not cp.exists():
-        return None
-    try:
-        data = json.loads(cp.read_text())
-        return Card(**data)
-    except (json.JSONDecodeError, TypeError, KeyError):
-        return None
+    with CardStore(slug) as store:
+        return store.get(rel_path)
 
 
 def save_card(slug: str, card: Card) -> None:
-    cp = card_path(slug, card.rel_path)
-    cp.parent.mkdir(parents=True, exist_ok=True)
-    cp.write_text(json.dumps(asdict(card), indent=2) + "\n")
+    with CardStore(slug) as store:
+        store.write(cards=[(card, (None, None))])
 
 
 def generate_card(repo_path: str, slug: str, rel_path: str, force: bool = False) -> Card | None:
-    abs_path = Path(repo_path) / rel_path
-
-    if not abs_path.is_file():
+    abs_path = os.path.join(repo_path, rel_path)
+    stamp = _stat_stamp(abs_path)
+    if stamp is None:
         return None
 
-    lang = detect_language(abs_path)
-    if lang is None:
-        return None
+    # The key has to be the same for a.py, ./a.py and /path/to/repo/a.py
+    rel_path = os.path.relpath(abs_path, repo_path)
 
-    h = file_hash(abs_path)
+    with CardStore(slug) as store:
+        known = {} if force else store.stamps([rel_path])
+        cards, touched = _read_batch(repo_path, [(rel_path, stamp)], known)
+        if not rel_path.startswith(".."):
+            store.write(cards, touched)
+        if touched:
+            return store.get(rel_path)
+    return cards[0][0] if cards else None
 
-    if not force:
-        existing = load_card(slug, rel_path)
-        if existing and existing.source_hash == h:
-            return existing
 
+def build_card(repo_path: str, rel_path: str) -> Card | None:
+    """Make a card without touching the store."""
+    path = Path(repo_path) / rel_path
     try:
-        content = abs_path.read_text(errors="replace")
-    except (OSError, PermissionError):
+        data = read_source(path)
+    except OSError:
         return None
+    return _make_card(path, rel_path, data, content_hash(data))
 
-    line_count = content.count("\n") + 1
-    parsed = parse_file(abs_path, content)
 
+def refresh_cards(
+    repo_path: str, slug: str, rel_paths: Iterable[str], *, force: bool = False,
+) -> RefreshResult:
+    """Bring the cards of some files up to date."""
+    rel_paths = list(dict.fromkeys(rel_paths))
+    with CardStore(slug) as store:
+        return _refresh(store, repo_path, rel_paths, store.stamps(rel_paths), force)
+
+
+def warm_repo(
+    repo_path: str, slug: str, ignore_patterns: list[str], *, force: bool = False,
+    progress: Callable[[int, int], None] | None = None,
+) -> RefreshResult:
+    """Bring all cards of a repo up to date and drop those of files it no longer has."""
+    if not os.path.isdir(repo_path):
+        return RefreshResult()  # maybe just not mounted, so keep the cards
+
+    with CardStore(slug) as store:
+        # Before listing the files: a card that a git hook adds in between must
+        # not look like one whose file is gone.
+        known = store.stamps()
+        files = collect_files(repo_path, ignore_patterns)
+        result = _refresh(store, repo_path, files, known, force, progress)
+
+        orphans = known.keys() - set(files)
+        if orphans and result.saved:
+            result.saved = store.write(deleted=orphans)
+            if result.saved:
+                result.removed += len(orphans)
+
+    if result.saved:
+        # One JSON file per card, from before there was a store
+        shutil.rmtree(cards_dir(slug), ignore_errors=True)
+    return result
+
+
+def _refresh(
+    store: CardStore, repo_path: str, rel_paths: list[str], known: dict[str, tuple],
+    force: bool, progress: Callable[[int, int], None] | None = None, retry: bool = True,
+) -> RefreshResult:
+    result = RefreshResult()
+    gone: list[str] = []
+    pending: list[tuple[str, tuple]] = []
+    for rel_path in rel_paths:
+        stamp = _stat_stamp(os.path.join(repo_path, rel_path))
+        if stamp is None:
+            if rel_path in known:
+                gone.append(rel_path)
+        elif not force and known.get(rel_path, ())[:2] == stamp:
+            result.cached += 1
+        else:
+            pending.append((rel_path, stamp))
+
+    total = len(rel_paths)
+    done = total - len(pending)
+    if progress:
+        progress(done, total)
+
+    if gone or pending:
+        # Even with nothing to delete: a store that cannot be written shows
+        # here, before we read files for nothing.
+        result.saved = store.write(deleted=gone)
+        if result.saved:
+            result.removed = len(gone)
+            batches = [pending[i:i + _BATCH] for i in range(0, len(pending), _BATCH)]
+            reusable = {} if force else known
+
+            def read(batch: list[tuple[str, tuple]]):
+                return _read_batch(repo_path, batch, reusable)
+
+            with ThreadPoolExecutor(_WORKERS) as pool:
+                # No variable for the map: once the loop is left, by Ctrl-C too,
+                # it has to go away and cancel what is still queued.
+                for batch, (cards, touched) in zip(batches, pool.map(read, batches)):
+                    result.saved = store.write(cards, touched)
+                    if not result.saved:
+                        break
+                    result.generated += len(cards)
+                    result.cached += len(touched)
+                    done += len(batch)
+                    if progress:
+                        progress(done, total)
+        if not result.saved and store.write_error is None and retry:
+            # The file was corrupt and got replaced. The cards we meant to keep
+            # went with it, so make them all again.
+            return _refresh(store, repo_path, rel_paths, {}, force, progress, retry=False)
+
+    result.skipped = total - result.generated - result.cached - result.removed
+    return result
+
+
+def _stat_stamp(path: str) -> tuple[int, int] | None:
+    """(mtime_ns, size), or None when there is no regular file."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size) if stat.S_ISREG(st.st_mode) else None
+
+
+def is_fresh(repo_path: str, rel_path: str, known: tuple | None) -> bool:
+    """Whether a file still has the content its card was made from."""
+    if known is None:
+        return False
+    path = os.path.join(repo_path, rel_path)
+    return known[:2] == _stat_stamp(path) or known[2] == file_hash(path)
+
+
+def _read_batch(
+    repo_path: str, batch: list[tuple[str, tuple]], known: dict[str, tuple],
+) -> tuple[list[tuple[Card, tuple]], list[tuple[str, tuple]]]:
+    """New cards, and paths of files that still have the content of their card."""
+    cards = []
+    touched = []
+    for rel_path, stamp in batch:
+        path = Path(repo_path) / rel_path
+        if detect_language(path) is None:
+            continue
+        try:
+            data = read_source(path)
+        except OSError:
+            continue
+        source_hash = content_hash(data)
+        if rel_path in known and known[rel_path][2] == source_hash:
+            touched.append((rel_path, stamp))
+            continue
+        card = _make_card(path, rel_path, data, source_hash)
+        if card:
+            cards.append((card, stamp))
+    return cards, touched
+
+
+def _make_card(path: Path, rel_path: str, data: bytes, source_hash: str) -> Card | None:
+    # What Path.read_text does, for bytes we already have
+    content = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="replace").read()
+    parsed = parse_file(path, content)
     if parsed is None:
         return None
 
-    purpose = _infer_purpose(rel_path, parsed)
-
-    card = Card(
+    return Card(
         rel_path=rel_path,
-        language=lang,
-        lines=line_count,
-        source_hash=h,
+        language=parsed.language,
+        lines=content.count("\n") + 1,
+        source_hash=source_hash,
         generated_at=time.time(),
-        purpose=purpose,
+        purpose=_infer_purpose(rel_path, parsed),
         imports=parsed.imports,
         exports=parsed.exports,
         functions=parsed.functions,
@@ -98,9 +230,6 @@ def generate_card(repo_path: str, slug: str, rel_path: str, force: bool = False)
         types=parsed.types,
         constants=parsed.constants,
     )
-
-    save_card(slug, card)
-    return card
 
 
 def render_card(card: Card, diff_stat: str = "") -> str:
@@ -190,38 +319,54 @@ def _infer_purpose(rel_path: str, parsed: ParseResult) -> str:
     return f"{parsed.language} module"
 
 
+def is_indexable(rel_path: str, ignore_patterns: list[str]) -> bool:
+    """Whether a path gets a card: a supported language, no hidden or ignored part."""
+    rules = _ignore_rules(tuple(ignore_patterns))
+    return (
+        not any(_is_ignored(part, *rules) for part in rel_path.split("/"))
+        and detect_language(Path(rel_path)) is not None
+    )
+
+
 def collect_files(repo_path: str, ignore_patterns: list[str]) -> list[str]:
-    result = []
-    repo = Path(repo_path)
-
-    ignore_set = set(ignore_patterns)
-
-    for root, dirs, files in os.walk(repo):
-        rel_root = os.path.relpath(root, repo)
-
-        dirs[:] = [
-            d for d in dirs
-            if d not in ignore_set
-            and not d.startswith(".")
-            and not any(
-                _matches_pattern(os.path.join(rel_root, d), p)
-                for p in ignore_patterns
-            )
-        ]
-
-        for f in files:
-            if f.startswith("."):
-                continue
-            rel = os.path.relpath(os.path.join(root, f), repo)
-            if any(_matches_pattern(rel, p) for p in ignore_patterns):
-                continue
-            if detect_language(Path(f)) is not None:
-                result.append(rel)
-
-    return sorted(result)
+    found = _git_files(repo_path)
+    if found is None:
+        found = _walk_files(repo_path, ignore_patterns)
+    return sorted(
+        rel_path for rel_path in set(found)
+        if is_indexable(rel_path, ignore_patterns)
+        and os.path.isfile(os.path.join(repo_path, rel_path))
+    )
 
 
-def _matches_pattern(path: str, pattern: str) -> bool:
-    if pattern.startswith("*."):
-        return path.endswith(pattern[1:])
-    return pattern in path.split(os.sep)
+def _git_files(repo_path: str) -> list[str] | None:
+    """Tracked files and untracked ones that are not ignored, None if git cannot say."""
+    found = []
+    # Two calls because --recurse-submodules only works for tracked files
+    for args in (["--cached", "--recurse-submodules"], ["--others", "--exclude-standard"]):
+        output = run_git(repo_path, "ls-files", "-z", *args)
+        if output is None:
+            return None
+        found += split_paths(output)
+    return found
+
+
+def _walk_files(repo_path: str, ignore_patterns: list[str]) -> list[str]:
+    rules = _ignore_rules(tuple(ignore_patterns))
+    found = []
+    for root, dirs, files in os.walk(repo_path):
+        dirs[:] = [d for d in dirs if not _is_ignored(d, *rules)]
+        found += [os.path.relpath(os.path.join(root, f), repo_path) for f in files]
+    return found
+
+
+@lru_cache
+def _ignore_rules(patterns: tuple[str, ...]) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Patterns split into plain names and the endings from "*.ext"."""
+    names = frozenset(p for p in patterns if not p.startswith("*."))
+    endings = tuple(p[1:] for p in patterns if p.startswith("*."))
+    return names, endings
+
+
+def _is_ignored(name: str, names: frozenset[str], endings: tuple[str, ...]) -> bool:
+    return name.startswith(".") or name in names or name.endswith(endings)
