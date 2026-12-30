@@ -1,25 +1,12 @@
 ---
-description: Use scout for codebase context instead of scanning files manually
-globs: **/*
+description: Use scout to get a map of the codebase before opening files
 alwaysApply: true
 ---
 
-# Codebase context via Scout
+## Scout: map of the codebase
 
-**Always run `scout context` before reading any files in a repo.** This gives you the full repo structure and the user's active working set in ~700 tokens instead of opening files blind. Only read full files when you need to edit them.
-
-## Commands
-
-- `scout context` - L0 workset (active changes) + L1 repo map (directory summaries). Start here, every time.
-- `scout context --full` - also include L2 file cards for related files. Use when you need more detail.
-- `scout card <file>` - compact summary of a specific file. Run this before reading a file in full.
-- `scout tree` - directory-level overview of the entire repo.
-- `scout ls <dir>` - list all file cards in a directory.
-
-## Setup
-
-If `scout context` fails with a "not initialized" error, run `scout init . && scout warm` first, then retry.
-
-## Key rule
-
-Do not open files just to understand what they contain. Use scout cards instead. Only read the full file when you need to edit it or see implementation details.
+- Before reading files in a repo, run `scout context`. If you're starting something new and git has no changes yet, run `scout context --for "<task>"`.
+- To understand a file, run `scout card <file>`. Open the file itself only to edit it or to see how it works inside.
+- On a "not initialized" error, run `scout init .` and retry.
+- Skip Scout in tiny repos (under about 50 files), or when you already know which file you need.
+- For other commands, or if the output looks wrong, use the `scout` skill.

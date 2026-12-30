@@ -47,6 +47,7 @@ This installs into its own virtualenv at `~/.scout/env/` and links `scout` into 
 | `--global` | Link into `/usr/local/bin` instead (needs sudo) |
 | `--dir ~/bin` | Link into another directory |
 | `--upgrade` | Reinstall over an existing install |
+| `--agents` / `--no-agents` | Set up Claude Code and Cursor, or don't, without asking |
 
 To remove it, run `bash uninstall.sh`. Add `--purge` to delete the indexed data too, or `--dry-run` to preview.
 
@@ -112,13 +113,22 @@ scout init ~/projects --scan --warm   # and build their cards now
 
 ## Connect your AI tool
 
-Copy the matching file from [`examples/`](examples/). It tells the assistant to check Scout before opening files.
+**Claude Code and Cursor:** the installer offers to do this for you. To do it later:
 
-| Tool | Copy | To |
-|---|---|---|
-| **Claude Code** | `CLAUDE.md` | Append to `~/.claude/CLAUDE.md`, or put in your project root |
-| **Cursor** | `scout.mdc` | `.cursor/rules/scout.mdc` in your project |
-| **GitHub Copilot** | `copilot-instructions.md` | `.github/copilot-instructions.md` |
+```bash
+bash agents.sh install      # or: uninstall
+```
+
+It adds two things for each tool it finds:
+
+- **A short rule** that is always loaded, so the assistant checks Scout before it opens files.
+- **A skill** with the full reference, loaded only when needed.
+
+In `~/.claude/CLAUDE.md` it only touches its own marked block.
+
+**GitHub Copilot:** copy [`copilot-instructions.md`](examples/copilot-instructions.md) to `.github/copilot-instructions.md` in your repo.
+
+To set up a single project instead, copy the files from [`examples/`](examples/).
 
 ## How it works
 

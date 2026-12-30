@@ -108,7 +108,7 @@ if [[ "$DRY_RUN" == false ]]; then
     fi
     echo ""
     read -p "Continue? [y/N] " confirm
-    if [[ "${confirm,,}" != "y" ]]; then
+    if [[ "$confirm" != [yY] ]]; then
         info "Cancelled."
         exit 0
     fi
@@ -133,6 +133,15 @@ fi
 # ── Remove venv ──
 
 remove "$SCOUT_VENV" "venv"
+
+# ── Remove the Claude Code and Cursor setup ──
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$DRY_RUN" == true ]]; then
+    bash "$SCRIPT_DIR/agents.sh" uninstall --dry-run
+else
+    bash "$SCRIPT_DIR/agents.sh" uninstall
+fi
 
 # ── Remove git hooks ──
 

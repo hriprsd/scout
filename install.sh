@@ -8,11 +8,14 @@ set -euo pipefail
 #   bash install.sh --global     # install to /usr/local/bin (needs sudo)
 #   bash install.sh --dir ~/bin  # install to a custom directory
 #   bash install.sh --upgrade    # reinstall over existing installation
+#   bash install.sh --agents     # also set up Claude Code and Cursor, without asking
+#   bash install.sh --no-agents  # don't, and don't ask
 
 SCOUT_HOME="$HOME/.scout"
 SCOUT_VENV="$SCOUT_HOME/env"
 INSTALL_DIR="$HOME/.local/bin"
 UPGRADE=false
+AGENTS=ask
 MIN_PYTHON="3.10"
 
 usage() {
@@ -22,6 +25,8 @@ usage() {
     echo "  --global       Install to /usr/local/bin (requires sudo)"
     echo "  --dir PATH     Install to a custom directory"
     echo "  --upgrade      Reinstall over existing installation"
+    echo "  --agents       Add the scout rule and skill to Claude Code and Cursor"
+    echo "  --no-agents    Don't add them, and don't ask"
     echo "  -h, --help     Show this help"
     exit 0
 }
@@ -31,6 +36,8 @@ while [[ $# -gt 0 ]]; do
         --global)   INSTALL_DIR="/usr/local/bin"; shift ;;
         --dir)      INSTALL_DIR="$2"; shift 2 ;;
         --upgrade)  UPGRADE=true; shift ;;
+        --agents)   AGENTS=yes; shift ;;
+        --no-agents) AGENTS=no; shift ;;
         -h|--help)  usage ;;
         *)          echo "Unknown option: $1"; usage ;;
     esac
@@ -42,6 +49,25 @@ info()  { echo -e "\033[1;37m[scout]\033[0m $1"; }
 ok()    { echo -e "\033[1;32m[scout]\033[0m $1"; }
 warn()  { echo -e "\033[1;33m[scout]\033[0m $1"; }
 fail()  { echo -e "\033[1;31m[scout]\033[0m $1"; exit 1; }
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+setup_agents() {
+    if [[ "$AGENTS" == ask ]]; then
+        if [[ -t 0 ]] && { [[ -d "$HOME/.claude" ]] || [[ -d "$HOME/.cursor" ]]; }; then
+            local answer
+            read -r -p "Set up Claude Code and Cursor to use scout? Adds a short rule and a skill. [Y/n] " answer || answer=n
+            case "$answer" in [nN]*) AGENTS=no ;; *) AGENTS=yes ;; esac
+        else
+            AGENTS=no
+        fi
+    fi
+    if [[ "$AGENTS" == yes ]]; then
+        bash "$SCRIPT_DIR/agents.sh" install
+    else
+        info "To set up Claude Code and Cursor later: bash agents.sh install"
+    fi
+}
 
 # ── Preflight checks ──
 
@@ -77,13 +103,12 @@ if [[ -d "$SCOUT_VENV" ]] && [[ "$UPGRADE" == false ]]; then
         current=$("$INSTALL_DIR/scout" --version 2>/dev/null || echo "unknown")
         warn "Scout is already installed ($current)"
         warn "Run with --upgrade to reinstall"
+        if [[ "$AGENTS" == yes ]]; then setup_agents; fi
         exit 0
     fi
 fi
 
-# ── Find source directory ──
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# ── Check source directory ──
 
 if [[ ! -f "$SCRIPT_DIR/pyproject.toml" ]]; then
     fail "Cannot find pyproject.toml. Run this script from the scout project directory."
@@ -107,7 +132,7 @@ info "Creating venv at $SCOUT_VENV..."
 # ── Install scout into venv ──
 
 info "Installing scout..."
-"$SCOUT_VENV/bin/pip" install --quiet --upgrade pip
+"$SCOUT_VENV/bin/pip" install --quiet --upgrade pip 2>/dev/null || warn "Could not upgrade pip, using the version that came with Python"
 "$SCOUT_VENV/bin/pip" install --quiet "$SCRIPT_DIR"
 
 # ── Verify it works ──
@@ -155,9 +180,10 @@ ok "Binary:  $SYMLINK"
 ok "Venv:    $SCOUT_VENV"
 ok "Data:    $SCOUT_HOME/repos/"
 echo ""
+setup_agents
+echo ""
 info "Get started:"
 echo "    cd your-repo"
 echo "    scout init"
-echo "    scout warm"
 echo "    scout context"
 echo ""
